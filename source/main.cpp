@@ -17,7 +17,7 @@ namespace {
 constexpr int32_t default_window_width = 1280;
 constexpr int32_t default_window_height = 720;
 
-constexpr char default_window_title[] = "Vulkan Starter App";
+constexpr char default_window_title[] = "Lab 3 - Obamium";
 
 GLFWwindow* glfw_window;
 
@@ -83,12 +83,15 @@ int main() {
 		ImGui::Render();
 
 		graphics::internal::FrameData fd = graphics::internal::prepare();
-		application::render(fd);
+		if (!application::render(fd)) {
+			status = EXIT_FAILURE;
+			break;
+		}
 		graphics::internal::submitAndPresent();
 	}
 
-	application::shutdown();
 err_application_init:
+	application::shutdown();
 	graphics::internal::shutdown();
 err_graphics_init:
 	ImGui_ImplGlfw_Shutdown();
@@ -99,5 +102,5 @@ err_imgui_init:
 err_null_window:
 	glfwTerminate();
 
-	return 0;
+	return status;
 }

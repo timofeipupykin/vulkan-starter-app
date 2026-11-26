@@ -40,7 +40,7 @@ VkShaderModule createShaderModule(const char* path) {
 	return result;
 }
 
-Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, const void* data) {
+Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool device_local) {
 	const VkBufferCreateInfo buffer = {
 		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
 		.size = size,
@@ -48,11 +48,15 @@ Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, const void* dat
 		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
 	};
 
-	const VmaAllocationCreateInfo allocation = {
-		.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
-		         VMA_ALLOCATION_CREATE_MAPPED_BIT,
-		.usage = VMA_MEMORY_USAGE_AUTO,
-	};
+	VmaAllocationCreateInfo allocation{};
+	if (device_local) {
+		allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+		allocation.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	} else {
+		allocation.usage = VMA_MEMORY_USAGE_AUTO;
+		allocation.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+		                   VMA_ALLOCATION_CREATE_MAPPED_BIT;
+	}
 
 	Buffer result;
 
@@ -62,16 +66,12 @@ Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, const void* dat
 		return {};
 	}
 
-	if (data != nullptr) {
-		uploadToBuffer(result, data, size);
-	}
-
 	return result;
 }
 
-void uploadToBuffer(const Buffer& buffer, const void* data, VkDeviceSize size) {
+bool uploadToBuffer(const Buffer& buffer, const void* data, VkDeviceSize size, VkDeviceSize offset) {
 	// Copies data and flushes CPU caches if memory is not host-coherent
-	vmaCopyMemoryToAllocation(internal::context.allocator, data, buffer.allocation, 0, size);
+	return vmaCopyMemoryToAllocation(internal::context.allocator, data, buffer.allocation, offset, size) == VK_SUCCESS;
 }
 
 void destroyBuffer(Buffer& buffer) {

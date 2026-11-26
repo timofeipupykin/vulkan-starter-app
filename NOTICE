@@ -1,1 +1,7 @@
 Copyright 2026 Vladimir Bakharev
+
+assets/obama.png is an AI-edited texture based on the official White House portrait of Barack
+Obama (December 6, 2012), photographed by Pete Souza, U.S. public domain.
+https://commons.wikimedia.org/wiki/File:President_Barack_Obama.jpg
+
+third_party/stb_image.h is distributed under the license included in that file.

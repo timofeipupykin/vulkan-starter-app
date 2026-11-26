@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <iostream>
 #include <vector>
 
@@ -9,6 +10,7 @@
 
 #include "graphics.hpp"
 #include "math.hpp"
+#include "scene_upload.hpp"
 
 namespace application {
 
@@ -17,6 +19,7 @@ namespace {
 struct Vertex {
 	math::vec3 position;
 	math::vec3 normal;
+	float u, v;
 };
 
 // Must match "uniform Uniforms" block in shaders/pyramid.vert and shaders/pyramid.frag (std140 layout).
@@ -32,19 +35,16 @@ struct Uniforms {
 	float light_intensity;       // 172
 	math::vec3 light_color;      // 176
 	float _pad1;                 // 188
-	math::vec3 albedo;           // 192
-	float _pad2;                 // 204
-	math::vec3 specular_color;   // 208
-	float shininess;             // 220
+	math::vec3 specular_color;   // 192
+	float shininess;             // 204
 };
 
-static_assert(sizeof(Uniforms) == 224);
+static_assert(sizeof(Uniforms) == 208);
 static_assert(offsetof(Uniforms, camera_position) == 128);
 static_assert(offsetof(Uniforms, ambient_color) == 144);
 static_assert(offsetof(Uniforms, light_direction) == 160);
 static_assert(offsetof(Uniforms, light_color) == 176);
-static_assert(offsetof(Uniforms, albedo) == 192);
-static_assert(offsetof(Uniforms, specular_color) == 208);
+static_assert(offsetof(Uniforms, specular_color) == 192);
 
 struct Camera {
 	math::vec3 position = {0.0f, 2.0f, 6.0f};
@@ -60,13 +60,12 @@ float rotation_speed = 0.5f; // radians per second
 Camera camera;
 
 math::vec3 ambient_color = {1.0f, 1.0f, 1.0f};
-float ambient_intensity = 0.1f;
+float ambient_intensity = 0.55f;
 
 math::vec3 light_direction = {-0.4f, -1.0f, -0.3f}; // normalized in update()
 math::vec3 light_color = {1.0f, 0.95f, 0.9f};
 float light_intensity = 1.0f;
 
-math::vec3 albedo = {0.8f, 0.3f, 0.2f};
 math::vec3 specular_color = {0.5f, 0.5f, 0.5f};
 float shininess = 64.0f;
 
@@ -76,6 +75,9 @@ double previous_time = -1.0;
 uint32_t pyramid_index_count = 0;
 
 Uniforms uniforms;
+graphics::Texture portrait;
+uint32_t uniform_stride;
+constexpr float model_positions[] = {-1.6f, 1.6f};
 
 graphics::Buffer vertex_buffer;
 graphics::Buffer index_buffer;
@@ -119,8 +121,11 @@ void buildPyramid(std::vector<Vertex>& vertices, std::vector<uint32_t>& indices)
 
 		const uint32_t first = uint32_t(vertices.size());
 
-		for (uint32_t corner : face) {
-			vertices.push_back({corners[corner], normal});
+		constexpr float side_uv[][2] = {{1, 1}, {0.5f, 0}, {0, 1}};
+		constexpr float base_uv[][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+		const auto* uv = face.size() == 3 ? side_uv : base_uv;
+		for (size_t i = 0; i < face.size(); ++i) {
+			vertices.push_back({corners[face[i]], normal, uv[i][0], uv[i][1]});
 		}
 
 		// Triangle fan: (0, 1, 2), (0, 2, 3), ...
@@ -141,18 +146,15 @@ math::vec3 safeDirection(math::vec3 direction) {
 bool createDescriptorSet() {
 	auto& context = graphics::internal::context;
 
-	const VkDescriptorSetLayoutBinding binding = {
-		.binding = 0,
-		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-		.descriptorCount = 1,
-		// Fragment shader reads camera, light and material from the same buffer
-		.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+	const VkDescriptorSetLayoutBinding bindings[] = {
+		{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+		{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
 	};
 
 	const VkDescriptorSetLayoutCreateInfo set_layout = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-		.bindingCount = 1,
-		.pBindings = &binding,
+		.bindingCount = 2,
+		.pBindings = bindings,
 	};
 
 	if (vkCreateDescriptorSetLayout(context.device, &set_layout, nullptr,
@@ -161,16 +163,16 @@ bool createDescriptorSet() {
 		return false;
 	}
 
-	const VkDescriptorPoolSize pool_size = {
-		.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-		.descriptorCount = 1,
+	const VkDescriptorPoolSize sizes[] = {
+		{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1},
+		{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
 	};
 
 	const VkDescriptorPoolCreateInfo pool = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
 		.maxSets = 1,
-		.poolSizeCount = 1,
-		.pPoolSizes = &pool_size,
+		.poolSizeCount = 2,
+		.pPoolSizes = sizes,
 	};
 
 	if (vkCreateDescriptorPool(context.device, &pool, nullptr, &descriptor_pool) != VK_SUCCESS) {
@@ -197,16 +199,14 @@ bool createDescriptorSet() {
 		.range = sizeof(Uniforms),
 	};
 
-	const VkWriteDescriptorSet write = {
-		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-		.dstSet = descriptor_set,
-		.dstBinding = 0,
-		.descriptorCount = 1,
-		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-		.pBufferInfo = &buffer_info,
+	const VkDescriptorImageInfo image_info{portrait.sampler, portrait.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+	const VkWriteDescriptorSet writes[] = {
+		{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = descriptor_set, .dstBinding = 0,
+		 .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &buffer_info},
+		{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = descriptor_set, .dstBinding = 1,
+		 .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &image_info},
 	};
-
-	vkUpdateDescriptorSets(context.device, 1, &write, 0, nullptr);
+	vkUpdateDescriptorSets(context.device, 2, writes, 0, nullptr);
 
 	return true;
 }
@@ -257,6 +257,7 @@ bool createPipeline() {
 			.format = VK_FORMAT_R32G32B32_SFLOAT,
 			.offset = offsetof(Vertex, normal),
 		},
+		{.location = 2, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = offsetof(Vertex, u)},
 	};
 
 	const VkPipelineVertexInputStateCreateInfo vertex_input = {
@@ -370,37 +371,25 @@ bool createPipeline() {
 } // namespace
 
 bool initialize() {
-	// Vectors are needed only here: createBuffer copies the data into the buffer right away
 	std::vector<Vertex> pyramid_vertices;
 	std::vector<uint32_t> pyramid_indices;
 	buildPyramid(pyramid_vertices, pyramid_indices);
 
 	pyramid_index_count = uint32_t(pyramid_indices.size());
 
-	vertex_buffer = graphics::createBuffer(pyramid_vertices.size() * sizeof(Vertex),
-	                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-	                                       pyramid_vertices.data());
-	index_buffer = graphics::createBuffer(pyramid_indices.size() * sizeof(uint32_t),
-	                                      VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-	                                      pyramid_indices.data());
-
-	uniform_buffer = graphics::createBuffer(sizeof(Uniforms),
-	                                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, nullptr);
-
-	if (vertex_buffer.buffer == VK_NULL_HANDLE || index_buffer.buffer == VK_NULL_HANDLE ||
-	    uniform_buffer.buffer == VK_NULL_HANDLE) {
+	if (!graphics::uploadScene(pyramid_vertices.data(), pyramid_vertices.size() * sizeof(Vertex),
+	                           pyramid_indices.data(), pyramid_indices.size() * sizeof(uint32_t),
+	                           vertex_buffer, index_buffer, portrait)) {
+		std::cerr << "Failed to upload pyramid geometry or portrait\n";
 		return false;
 	}
-
-	if (!createDescriptorSet()) {
-		return false;
-	}
-
-	if (!createPipeline()) {
-		return false;
-	}
-
-	return true;
+	VkPhysicalDeviceProperties properties;
+	vkGetPhysicalDeviceProperties(graphics::internal::context.physical_device, &properties);
+	const VkDeviceSize alignment = properties.limits.minUniformBufferOffsetAlignment;
+	uniform_stride = uint32_t((sizeof(Uniforms) + alignment - 1) / alignment * alignment);
+	uniform_buffer = graphics::createBuffer(std::size(model_positions) * uniform_stride,
+	                                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+	return uniform_buffer.buffer && createDescriptorSet() && createPipeline();
 }
 
 void shutdown() {
@@ -414,6 +403,7 @@ void shutdown() {
 	vkDestroyDescriptorPool(context.device, descriptor_pool, nullptr);
 	vkDestroyDescriptorSetLayout(context.device, descriptor_set_layout, nullptr);
 
+	graphics::destroyTexture(portrait);
 	graphics::destroyBuffer(uniform_buffer);
 	graphics::destroyBuffer(index_buffer);
 	graphics::destroyBuffer(vertex_buffer);
@@ -431,7 +421,8 @@ void update(double time) {
 	rotation_angle += delta_time * rotation_speed;
 
 	ImGui::SetNextWindowSize(ImVec2(400.0f, 0.0f), ImGuiCond_FirstUseEver);
-	ImGui::Begin("Lab 2");
+	ImGui::SetNextWindowCollapsed(true, ImGuiCond_FirstUseEver);
+	ImGui::Begin("Lab 3 - Obamium");
 	ImGui::ColorEdit3("Background", clear_color);
 	ImGui::SliderFloat("Rotation speed", &rotation_speed, 0.0f, 3.0f);
 
@@ -462,7 +453,6 @@ void update(double time) {
 	}
 
 	if (ImGui::CollapsingHeader("Material", ImGuiTreeNodeFlags_DefaultOpen)) {
-		ImGui::ColorEdit3("Albedo", &albedo.x);
 		ImGui::ColorEdit3("Specular", &specular_color.x);
 		// pow(0, 0) is undefined, so shininess is at least 1
 		ImGui::SliderFloat("Shininess", &shininess, 1.0f, 256.0f, "%.1f",
@@ -490,22 +480,28 @@ void update(double time) {
 	uniforms.light_direction = safeDirection(light_direction);
 	uniforms.light_intensity = light_intensity;
 	uniforms.light_color = light_color;
-	uniforms.albedo = albedo;
 	uniforms.specular_color = specular_color;
 	uniforms.shininess = shininess;
 }
 
-void render(const graphics::internal::FrameData& fd) {
+bool render(const graphics::internal::FrameData& fd) {
 	auto& context = graphics::internal::context;
 
 	if (fd.command_buffer == VK_NULL_HANDLE) {
-		return;
+		return false;
 	}
 
 	const VkCommandBuffer cb = fd.command_buffer;
 
 	// Safe here: prepare() has already waited for the previous frame to finish on GPU
-	graphics::uploadToBuffer(uniform_buffer, &uniforms, sizeof(uniforms));
+	for (size_t i = 0; i < std::size(model_positions); ++i) {
+		Uniforms model = uniforms;
+		model.model = math::translate(model_positions[i], 0, 0) * uniforms.model;
+		if (!graphics::uploadToBuffer(uniform_buffer, &model, sizeof(model), i * uniform_stride)) {
+			std::cerr << "Failed to update scene uniforms\n";
+			return false;
+		}
+	}
 
 	vkResetCommandBuffer(cb, 0);
 
@@ -549,14 +545,16 @@ void render(const graphics::internal::FrameData& fd) {
 	const VkDeviceSize vertex_offset = 0;
 	vkCmdBindVertexBuffers(cb, 0, 1, &vertex_buffer.buffer, &vertex_offset);
 	vkCmdBindIndexBuffer(cb, index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-	vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
-	                        0, 1, &descriptor_set, 0, nullptr);
-
-	vkCmdDrawIndexed(cb, pyramid_index_count, 1, 0, 0, 0);
+	for (uint32_t i = 0; i < std::size(model_positions); ++i) {
+		const uint32_t offset = i * uniform_stride;
+		vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
+		                        0, 1, &descriptor_set, 1, &offset);
+		vkCmdDrawIndexed(cb, pyramid_index_count, 1, 0, 0, 0);
+	}
 
 	vkCmdEndRenderPass(cb);
 
-	vkEndCommandBuffer(cb);
+	return vkEndCommandBuffer(cb) == VK_SUCCESS;
 }
 
 } // namespace application

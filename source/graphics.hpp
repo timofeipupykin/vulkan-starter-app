@@ -14,9 +14,9 @@ struct Buffer {
 // Reads SPIR-V file (path is relative to the working directory)
 VkShaderModule createShaderModule(const char* path);
 
-// Creates host-visible buffer, optionally filling it with data
-Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, const void* data);
-void uploadToBuffer(const Buffer& buffer, const void* data, VkDeviceSize size);
+// Creates host-visible storage by default, or GPU storage for transfer destinations
+Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool device_local = false);
+bool uploadToBuffer(const Buffer& buffer, const void* data, VkDeviceSize size, VkDeviceSize offset = 0);
 void destroyBuffer(Buffer& buffer);
 
 } // namespace graphics
