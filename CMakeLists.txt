@@ -6,7 +6,7 @@ project(vulkan-starter-app LANGUAGES C CXX)
 # compile_commands.json for clangd / IntelliSense (see .vscode/settings.json)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-add_executable(${PROJECT_NAME} source/main.cpp source/scene_upload.cpp source/graphics_internal.cpp source/application.cpp source/graphics.cpp)
+add_executable(${PROJECT_NAME} source/main.cpp source/scene_upload.cpp source/shadow_map.cpp source/graphics_internal.cpp source/application.cpp source/graphics.cpp)
 
 if(LINUX)
 	target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
@@ -97,7 +97,7 @@ if(GLSLC_FOUND)
 		add_custom_command(
 			OUTPUT ${SHADER_BINARY_PATH}
 			COMMAND glslc ${SHADER_SOURCE} -o ${SHADER_BINARY_PATH}
-			DEPENDS ${SHADER_SOURCE}
+			DEPENDS ${SHADER_SOURCE} ${CMAKE_SOURCE_DIR}/shaders/uniforms.glsl
 			COMMENT "Compiling ${SHADER_FILE} shader"
 		)
 
@@ -109,6 +109,7 @@ if(GLSLC_FOUND)
 
 	compile_shader(pyramid.vert)
 	compile_shader(pyramid.frag)
+	compile_shader(shadow.vert)
 
 	add_custom_target(shaders DEPENDS ${_SHADER_BINARIES})
 	add_dependencies(${PROJECT_NAME} shaders)

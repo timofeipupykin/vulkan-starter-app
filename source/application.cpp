@@ -10,7 +10,7 @@
 
 #include "graphics.hpp"
 #include "math.hpp"
-#include "scene_upload.hpp"
+#include "shadow_map.hpp"
 
 namespace application {
 
@@ -22,7 +22,7 @@ struct Vertex {
 	float u, v;
 };
 
-// Must match "uniform Uniforms" block in shaders/pyramid.vert and shaders/pyramid.frag (std140 layout).
+// Must match shaders/uniforms.glsl (std140 layout).
 // vec3 is aligned to 16 bytes but takes 12, so a float fits right after it; otherwise padding is needed.
 struct Uniforms {
 	math::mat4 model;            //   0
@@ -37,14 +37,19 @@ struct Uniforms {
 	float _pad1;                 // 188
 	math::vec3 specular_color;   // 192
 	float shininess;             // 204
+	math::mat4 light_view_projection;
+	float material[4];           // RGB albedo, texture weight
 };
 
-static_assert(sizeof(Uniforms) == 208);
+static_assert(sizeof(Uniforms) == 288);
 static_assert(offsetof(Uniforms, camera_position) == 128);
 static_assert(offsetof(Uniforms, ambient_color) == 144);
 static_assert(offsetof(Uniforms, light_direction) == 160);
 static_assert(offsetof(Uniforms, light_color) == 176);
 static_assert(offsetof(Uniforms, specular_color) == 192);
+
+static_assert(offsetof(Uniforms, light_view_projection) == 208);
+static_assert(offsetof(Uniforms, material) == 272);
 
 struct Camera {
 	math::vec3 position = {0.0f, 2.0f, 6.0f};
@@ -60,9 +65,9 @@ float rotation_speed = 0.5f; // radians per second
 Camera camera;
 
 math::vec3 ambient_color = {1.0f, 1.0f, 1.0f};
-float ambient_intensity = 0.55f;
+float ambient_intensity = 0.32f;
 
-math::vec3 light_direction = {-0.4f, -1.0f, -0.3f}; // normalized in update()
+math::vec3 light_direction = {-1.5f, -1.0f, -0.5f}; // normalized in update()
 math::vec3 light_color = {1.0f, 0.95f, 0.9f};
 float light_intensity = 1.0f;
 
@@ -72,12 +77,20 @@ float shininess = 64.0f;
 float rotation_angle = 0.0f;
 double previous_time = -1.0;
 
-uint32_t pyramid_index_count = 0;
+struct SceneObject {
+	uint32_t first_index;
+	uint32_t index_count;
+	float x;
+	bool floor;
+};
+SceneObject objects[3];
+graphics::ShadowMap shadow_map;
+float shadow_half_width = 8.0f;
+float depth_bias = 2.0f;
 
 Uniforms uniforms;
 graphics::Texture portrait;
 uint32_t uniform_stride;
-constexpr float model_positions[] = {-1.6f, 1.6f};
 
 graphics::Buffer vertex_buffer;
 graphics::Buffer index_buffer;
@@ -89,6 +102,7 @@ VkDescriptorSet descriptor_set;
 
 VkPipelineLayout pipeline_layout;
 VkPipeline pipeline;
+VkPipeline shadow_pipeline;
 
 // Regular square pyramid: base 2x2 at y = -0.75, apex at y = 0.75.
 // Origin is in the middle of the height, so the pyramid rotates around itself.
@@ -149,11 +163,12 @@ bool createDescriptorSet() {
 	const VkDescriptorSetLayoutBinding bindings[] = {
 		{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
 		{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+		{2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
 	};
 
 	const VkDescriptorSetLayoutCreateInfo set_layout = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-		.bindingCount = 2,
+		.bindingCount = std::size(bindings),
 		.pBindings = bindings,
 	};
 
@@ -165,7 +180,7 @@ bool createDescriptorSet() {
 
 	const VkDescriptorPoolSize sizes[] = {
 		{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1},
-		{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
+		{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
 	};
 
 	const VkDescriptorPoolCreateInfo pool = {
@@ -200,24 +215,38 @@ bool createDescriptorSet() {
 	};
 
 	const VkDescriptorImageInfo image_info{portrait.sampler, portrait.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+	const VkDescriptorImageInfo depth_info{shadow_map.texture.sampler, shadow_map.texture.view,
+	                                       VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
 	const VkWriteDescriptorSet writes[] = {
 		{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = descriptor_set, .dstBinding = 0,
 		 .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &buffer_info},
 		{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = descriptor_set, .dstBinding = 1,
 		 .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &image_info},
+		{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = descriptor_set, .dstBinding = 2,
+		 .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &depth_info},
 	};
-	vkUpdateDescriptorSets(context.device, 2, writes, 0, nullptr);
+	vkUpdateDescriptorSets(context.device, std::size(writes), writes, 0, nullptr);
 
 	return true;
 }
 
-bool createPipeline() {
+bool createPipelineLayout() {
+	const VkPipelineLayoutCreateInfo layout = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+		.setLayoutCount = 1,
+		.pSetLayouts = &descriptor_set_layout,
+	};
+
+	return vkCreatePipelineLayout(graphics::internal::context.device, &layout, nullptr, &pipeline_layout) == VK_SUCCESS;
+}
+
+bool createPipeline(bool shadow_only, VkPipeline& output) {
 	auto& context = graphics::internal::context;
 
-	VkShaderModule vertex_shader = graphics::createShaderModule("shaders/pyramid.vert.spv");
-	VkShaderModule fragment_shader = graphics::createShaderModule("shaders/pyramid.frag.spv");
+	VkShaderModule vertex_shader = graphics::createShaderModule(shadow_only ? "shaders/shadow.vert.spv" : "shaders/pyramid.vert.spv");
+	VkShaderModule fragment_shader = shadow_only ? VK_NULL_HANDLE : graphics::createShaderModule("shaders/pyramid.frag.spv");
 
-	if (vertex_shader == VK_NULL_HANDLE || fragment_shader == VK_NULL_HANDLE) {
+	if (vertex_shader == VK_NULL_HANDLE || (!shadow_only && fragment_shader == VK_NULL_HANDLE)) {
 		vkDestroyShaderModule(context.device, vertex_shader, nullptr);
 		vkDestroyShaderModule(context.device, fragment_shader, nullptr);
 		return false;
@@ -264,7 +293,7 @@ bool createPipeline() {
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
 		.vertexBindingDescriptionCount = 1,
 		.pVertexBindingDescriptions = &vertex_binding,
-		.vertexAttributeDescriptionCount = sizeof(vertex_attributes) / sizeof(vertex_attributes[0]),
+		.vertexAttributeDescriptionCount = shadow_only ? 1u : uint32_t(std::size(vertex_attributes)),
 		.pVertexAttributeDescriptions = vertex_attributes,
 	};
 
@@ -285,6 +314,7 @@ bool createPipeline() {
 		.polygonMode = VK_POLYGON_MODE_FILL,
 		.cullMode = VK_CULL_MODE_BACK_BIT,
 		.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+		.depthBiasEnable = shadow_only,
 		.lineWidth = 1.0f,
 	};
 
@@ -308,37 +338,30 @@ bool createPipeline() {
 
 	const VkPipelineColorBlendStateCreateInfo color_blend = {
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-		.attachmentCount = 1,
+		.attachmentCount = shadow_only ? 0u : 1u,
 		.pAttachments = &color_blend_attachment,
 	};
 
 	const VkDynamicState dynamic_states[] = {
 		VK_DYNAMIC_STATE_VIEWPORT,
 		VK_DYNAMIC_STATE_SCISSOR,
+		VK_DYNAMIC_STATE_DEPTH_BIAS,
 	};
 
 	const VkPipelineDynamicStateCreateInfo dynamic = {
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-		.dynamicStateCount = sizeof(dynamic_states) / sizeof(dynamic_states[0]),
+		.dynamicStateCount = shadow_only ? 3u : 2u,
 		.pDynamicStates = dynamic_states,
 	};
 
-	const VkPipelineLayoutCreateInfo layout = {
-		.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-		.setLayoutCount = 1,
-		.pSetLayouts = &descriptor_set_layout,
+	const VkPipelineRenderingCreateInfo rendering{
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+		.depthAttachmentFormat = shadow_map.format,
 	};
-
-	if (vkCreatePipelineLayout(context.device, &layout, nullptr, &pipeline_layout) != VK_SUCCESS) {
-		std::cerr << "Failed to create Vulkan pipeline layout\n";
-		vkDestroyShaderModule(context.device, vertex_shader, nullptr);
-		vkDestroyShaderModule(context.device, fragment_shader, nullptr);
-		return false;
-	}
-
 	const VkGraphicsPipelineCreateInfo graphics_pipeline = {
 		.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-		.stageCount = sizeof(stages) / sizeof(stages[0]),
+		.pNext = shadow_only ? &rendering : nullptr,
+		.stageCount = shadow_only ? 1u : 2u,
 		.pStages = stages,
 		.pVertexInputState = &vertex_input,
 		.pInputAssemblyState = &input_assembly,
@@ -349,12 +372,12 @@ bool createPipeline() {
 		.pColorBlendState = &color_blend,
 		.pDynamicState = &dynamic,
 		.layout = pipeline_layout,
-		.renderPass = context.render_pass,
+		.renderPass = shadow_only ? VK_NULL_HANDLE : context.render_pass,
 		.subpass = 0,
 	};
 
 	const VkResult result = vkCreateGraphicsPipelines(context.device, VK_NULL_HANDLE, 1,
-	                                                  &graphics_pipeline, nullptr, &pipeline);
+	                                                  &graphics_pipeline, nullptr, &output);
 
 	// Shader modules are only needed during pipeline creation
 	vkDestroyShaderModule(context.device, vertex_shader, nullptr);
@@ -368,17 +391,54 @@ bool createPipeline() {
 	return true;
 }
 
+void drawScene(VkCommandBuffer cb, VkPipeline pass_pipeline, VkExtent2D extent) {
+	const VkViewport viewport = {
+		.x = 0.0f,
+		.y = 0.0f,
+		.width = float(extent.width),
+		.height = float(extent.height),
+		.minDepth = 0.0f,
+		.maxDepth = 1.0f,
+	};
+
+	const VkRect2D scissor = { .offset = {0, 0}, .extent = extent };
+
+	vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pass_pipeline);
+	vkCmdSetViewport(cb, 0, 1, &viewport);
+	vkCmdSetScissor(cb, 0, 1, &scissor);
+
+	const VkDeviceSize vertex_offset = 0;
+	vkCmdBindVertexBuffers(cb, 0, 1, &vertex_buffer.buffer, &vertex_offset);
+	vkCmdBindIndexBuffer(cb, index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+	for (uint32_t i = 0; i < std::size(objects); ++i) {
+		const uint32_t offset = i * uniform_stride;
+		vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
+		                        0, 1, &descriptor_set, 1, &offset);
+		vkCmdDrawIndexed(cb, objects[i].index_count, 1, objects[i].first_index, 0, 0);
+	}
+}
+
 } // namespace
 
 bool initialize() {
-	std::vector<Vertex> pyramid_vertices;
-	std::vector<uint32_t> pyramid_indices;
-	buildPyramid(pyramid_vertices, pyramid_indices);
+	std::vector<Vertex> vertices;
+	std::vector<uint32_t> indices;
+	buildPyramid(vertices, indices);
 
-	pyramid_index_count = uint32_t(pyramid_indices.size());
+	const uint32_t pyramid_count = uint32_t(indices.size());
+	objects[0] = {0, pyramid_count, -1.6f, false};
+	objects[1] = {0, pyramid_count,  1.6f, false};
+	objects[2] = {pyramid_count, 6, 0.0f, true};
+	const uint32_t first = uint32_t(vertices.size());
+	const math::vec3 up{0, 1, 0};
+	vertices.insert(vertices.end(), {
+		{{-5, -0.76f, -5}, up, 0, 0}, {{-5, -0.76f, 5}, up, 0, 1},
+		{{ 5, -0.76f,  5}, up, 1, 1}, {{ 5, -0.76f, -5}, up, 1, 0},
+	});
+	indices.insert(indices.end(), {first, first + 1, first + 2, first, first + 2, first + 3});
 
-	if (!graphics::uploadScene(pyramid_vertices.data(), pyramid_vertices.size() * sizeof(Vertex),
-	                           pyramid_indices.data(), pyramid_indices.size() * sizeof(uint32_t),
+	if (!graphics::uploadScene(vertices.data(), vertices.size() * sizeof(Vertex),
+	                           indices.data(), indices.size() * sizeof(uint32_t),
 	                           vertex_buffer, index_buffer, portrait)) {
 		std::cerr << "Failed to upload pyramid geometry or portrait\n";
 		return false;
@@ -387,15 +447,17 @@ bool initialize() {
 	vkGetPhysicalDeviceProperties(graphics::internal::context.physical_device, &properties);
 	const VkDeviceSize alignment = properties.limits.minUniformBufferOffsetAlignment;
 	uniform_stride = uint32_t((sizeof(Uniforms) + alignment - 1) / alignment * alignment);
-	uniform_buffer = graphics::createBuffer(std::size(model_positions) * uniform_stride,
+	uniform_buffer = graphics::createBuffer(std::size(objects) * uniform_stride,
 	                                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-	return uniform_buffer.buffer && createDescriptorSet() && createPipeline();
+	return uniform_buffer.buffer && shadow_map.create() && createDescriptorSet() && createPipelineLayout() &&
+	       createPipeline(false, pipeline) && createPipeline(true, shadow_pipeline);
 }
 
 void shutdown() {
 	auto& context = graphics::internal::context;
 	vkQueueWaitIdle(context.graphics_queue);
 
+	vkDestroyPipeline(context.device, shadow_pipeline, nullptr);
 	vkDestroyPipeline(context.device, pipeline, nullptr);
 	vkDestroyPipelineLayout(context.device, pipeline_layout, nullptr);
 
@@ -403,6 +465,7 @@ void shutdown() {
 	vkDestroyDescriptorPool(context.device, descriptor_pool, nullptr);
 	vkDestroyDescriptorSetLayout(context.device, descriptor_set_layout, nullptr);
 
+	graphics::destroyTexture(shadow_map.texture);
 	graphics::destroyTexture(portrait);
 	graphics::destroyBuffer(uniform_buffer);
 	graphics::destroyBuffer(index_buffer);
@@ -422,9 +485,12 @@ void update(double time) {
 
 	ImGui::SetNextWindowSize(ImVec2(400.0f, 0.0f), ImGuiCond_FirstUseEver);
 	ImGui::SetNextWindowCollapsed(true, ImGuiCond_FirstUseEver);
-	ImGui::Begin("Lab 3 - Obamium");
+	ImGui::Begin("Lab 4 - Shadow mapping");
 	ImGui::ColorEdit3("Background", clear_color);
 	ImGui::SliderFloat("Rotation speed", &rotation_speed, 0.0f, 3.0f);
+
+	ImGui::SliderFloat("Sun half-width", &shadow_half_width, 2.0f, 12.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+	ImGui::SliderFloat("Depth bias", &depth_bias, 0.0f, 12.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 
 	// Ctrl+Click allows typing a value out of the slider range, AlwaysClamp forbids that
 	if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -478,6 +544,10 @@ void update(double time) {
 	uniforms.ambient_color = ambient_color;
 	uniforms.ambient_intensity = ambient_intensity;
 	uniforms.light_direction = safeDirection(light_direction);
+	const math::vec3 direction = uniforms.light_direction;
+	const math::vec3 up = std::abs(direction.y) > 0.99f ? math::vec3{0, 0, 1} : math::vec3{0, 1, 0};
+	uniforms.light_view_projection = math::orthographic(shadow_half_width, 0.1f, 25.0f) *
+	                                 math::lookAt(direction * -12.0f, {0, 0, 0}, up);
 	uniforms.light_intensity = light_intensity;
 	uniforms.light_color = light_color;
 	uniforms.specular_color = specular_color;
@@ -494,9 +564,16 @@ bool render(const graphics::internal::FrameData& fd) {
 	const VkCommandBuffer cb = fd.command_buffer;
 
 	// Safe here: prepare() has already waited for the previous frame to finish on GPU
-	for (size_t i = 0; i < std::size(model_positions); ++i) {
+	for (size_t i = 0; i < std::size(objects); ++i) {
 		Uniforms model = uniforms;
-		model.model = math::translate(model_positions[i], 0, 0) * uniforms.model;
+		if (objects[i].floor) {
+			model.model = math::identity();
+			model.material[0] = model.material[1] = model.material[2] = 0.55f;
+			model.specular_color = {};
+		} else {
+			model.model = math::translate(objects[i].x, 0, 0) * uniforms.model;
+			model.material[3] = 1.0f;
+		}
 		if (!graphics::uploadToBuffer(uniform_buffer, &model, sizeof(model), i * uniform_stride)) {
 			std::cerr << "Failed to update scene uniforms\n";
 			return false;
@@ -510,7 +587,13 @@ bool render(const graphics::internal::FrameData& fd) {
 		.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
 	};
 
-	vkBeginCommandBuffer(cb, &begin);
+	if (vkBeginCommandBuffer(cb, &begin) != VK_SUCCESS) return false;
+
+	shadow_map.begin(cb);
+	// Slope compensation covers the depth variation across a shadow texel.
+	vkCmdSetDepthBias(cb, depth_bias, 0.0f, depth_bias);
+	drawScene(cb, shadow_pipeline, graphics::ShadowMap::extent);
+	shadow_map.end(cb);
 
 	VkClearValue clear_values[2];
 	clear_values[0].color = {{clear_color[0], clear_color[1], clear_color[2], 1.0f}};
@@ -527,30 +610,7 @@ bool render(const graphics::internal::FrameData& fd) {
 
 	vkCmdBeginRenderPass(cb, &render_pass_begin, VK_SUBPASS_CONTENTS_INLINE);
 
-	const VkViewport viewport = {
-		.x = 0.0f,
-		.y = 0.0f,
-		.width = float(context.swapchain_extent.width),
-		.height = float(context.swapchain_extent.height),
-		.minDepth = 0.0f,
-		.maxDepth = 1.0f,
-	};
-
-	const VkRect2D scissor = { .offset = {0, 0}, .extent = context.swapchain_extent };
-
-	vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-	vkCmdSetViewport(cb, 0, 1, &viewport);
-	vkCmdSetScissor(cb, 0, 1, &scissor);
-
-	const VkDeviceSize vertex_offset = 0;
-	vkCmdBindVertexBuffers(cb, 0, 1, &vertex_buffer.buffer, &vertex_offset);
-	vkCmdBindIndexBuffer(cb, index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-	for (uint32_t i = 0; i < std::size(model_positions); ++i) {
-		const uint32_t offset = i * uniform_stride;
-		vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
-		                        0, 1, &descriptor_set, 1, &offset);
-		vkCmdDrawIndexed(cb, pyramid_index_count, 1, 0, 0, 0);
-	}
+	drawScene(cb, pipeline, context.swapchain_extent);
 
 	vkCmdEndRenderPass(cb);
 

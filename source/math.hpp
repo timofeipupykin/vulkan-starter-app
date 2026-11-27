@@ -131,6 +131,30 @@ inline mat4 rotateY(float angle) {
 	return tmp;
 }
 
+inline mat4 lookAt(vec3 eye, vec3 target, vec3 up) {
+	const vec3 forward = normalize(target - eye);
+	const vec3 right = normalize(cross(forward, up));
+	const vec3 vertical = cross(right, forward);
+	const vec3 axes[] = {right, vertical, -forward};
+	mat4 result = identity();
+	for (size_t row = 0; row < 3; ++row) {
+		result(row, 0) = axes[row].x;
+		result(row, 1) = axes[row].y;
+		result(row, 2) = axes[row].z;
+		result(row, 3) = -dot(axes[row], eye);
+	}
+	return result;
+}
+
+inline mat4 orthographic(float half_width, float near_z, float far_z) {
+	mat4 result = identity();
+	result(0, 0) = 1.0f / half_width;
+	result(1, 1) = -1.0f / half_width;
+	result(2, 2) = 1.0f / (near_z - far_z);
+	result(2, 3) = near_z / (near_z - far_z);
+	return result;
+}
+
 // Perspective projection for Vulkan: camera looks along -Z,
 // clip space Y points down and depth is mapped to [0, 1]
 inline mat4 perspective(float fov_y, float aspect, float near_z, float far_z) {

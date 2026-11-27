@@ -1,15 +1,7 @@
 #version 450
 
-// Must match struct Uniforms in source/application.cpp
-layout(set = 0, binding = 0) uniform Uniforms {
-	mat4 model;
-	mat4 view_projection;
-	vec3 camera_position;
-	vec3 ambient_color;   float ambient_intensity;
-	vec3 light_direction; float light_intensity;
-	vec3 light_color;
-	vec3 specular_color;  float shininess;
-} u;
+#extension GL_GOOGLE_include_directive : require
+#include "uniforms.glsl"
 
 layout(location = 0) in vec3 v_world_position;
 layout(location = 1) in vec3 v_normal;
@@ -19,6 +11,17 @@ layout(location = 0) out vec4 out_color;
 layout(location = 2) in vec2 uv;
 layout(set = 0, binding = 1) uniform sampler2D portrait;
 
+layout(location = 3) in vec4 light_clip;
+layout(set = 0, binding = 2) uniform sampler2DShadow shadow_map;
+
+float sunlightVisibility() {
+	vec3 ndc = light_clip.xyz / light_clip.w;
+	vec2 shadow_uv = ndc.xy * 0.5 + 0.5;
+	if (any(lessThan(shadow_uv, vec2(0))) || any(greaterThan(shadow_uv, vec2(1))) ||
+	    ndc.z < 0.0 || ndc.z >= 1.0) return 1.0;
+	return textureLod(shadow_map, vec3(shadow_uv, ndc.z), 0.0);
+}
+
 void main() {
 	// Interpolated normal is not unit length in general
 	vec3 N = normalize(v_normal);
@@ -26,7 +29,7 @@ void main() {
 	// Directional light: the same direction to the light for every point
 	vec3 L = -u.light_direction;
 
-	vec3 albedo = texture(portrait, uv).rgb;
+	vec3 albedo = mix(u.material.rgb, texture(portrait, uv).rgb, u.material.a);
 	vec3 color = u.ambient_color * u.ambient_intensity * albedo;
 
 	float n_dot_l = max(dot(N, L), 0.0);
@@ -36,7 +39,7 @@ void main() {
 		vec3 H = normalize(L + V);
 		float specular = pow(max(dot(N, H), 0.0), u.shininess);
 
-		color += (albedo * n_dot_l + u.specular_color * specular) *
+		color += sunlightVisibility() * (albedo * n_dot_l + u.specular_color * specular) *
 		         u.light_color * u.light_intensity;
 	}
 
