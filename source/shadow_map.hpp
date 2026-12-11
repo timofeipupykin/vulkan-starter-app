@@ -5,12 +5,12 @@
 namespace graphics {
 
 struct ShadowMap {
-	static constexpr VkExtent2D extent{1024, 1024};
+	VkExtent2D extent{};
 	Texture texture;
 	VkFormat format = VK_FORMAT_UNDEFINED;
 	VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-	bool create();
+	bool create(uint32_t resolution);
 	void begin(VkCommandBuffer cb);
 	void end(VkCommandBuffer cb);
 };

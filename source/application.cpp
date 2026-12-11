@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <iterator>
 #include <iostream>
+#include <utility>
 #include <vector>
 
 #include <imgui.h>
@@ -85,6 +86,8 @@ struct SceneObject {
 };
 SceneObject objects[3];
 graphics::ShadowMap shadow_map;
+int shadow_resolution_level = 2; // 256 << 2 = 1024 pixels
+bool shadow_resize_failed = false;
 float shadow_half_width = 8.0f;
 float depth_bias = 2.0f;
 
@@ -157,6 +160,27 @@ math::vec3 safeDirection(math::vec3 direction) {
 	return math::normalize(direction);
 }
 
+void updateShadowDescriptor() {
+	const VkDescriptorImageInfo depth_info{shadow_map.texture.sampler, shadow_map.texture.view,
+	                                       VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+	const VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = descriptor_set, .dstBinding = 2,
+		 .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &depth_info};
+	vkUpdateDescriptorSets(graphics::internal::context.device, 1, &write, 0, nullptr);
+}
+
+bool resizeShadowMap(uint32_t resolution) {
+	auto& context = graphics::internal::context;
+	graphics::ShadowMap replacement{};
+	if (!replacement.create(resolution) || vkQueueWaitIdle(context.graphics_queue) != VK_SUCCESS) {
+		graphics::destroyTexture(replacement.texture);
+		return false;
+	}
+	std::swap(shadow_map, replacement);
+	updateShadowDescriptor();
+	graphics::destroyTexture(replacement.texture);
+	return true;
+}
+
 bool createDescriptorSet() {
 	auto& context = graphics::internal::context;
 
@@ -215,17 +239,14 @@ bool createDescriptorSet() {
 	};
 
 	const VkDescriptorImageInfo image_info{portrait.sampler, portrait.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-	const VkDescriptorImageInfo depth_info{shadow_map.texture.sampler, shadow_map.texture.view,
-	                                       VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
 	const VkWriteDescriptorSet writes[] = {
 		{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = descriptor_set, .dstBinding = 0,
 		 .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &buffer_info},
 		{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = descriptor_set, .dstBinding = 1,
 		 .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &image_info},
-		{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = descriptor_set, .dstBinding = 2,
-		 .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &depth_info},
 	};
 	vkUpdateDescriptorSets(context.device, std::size(writes), writes, 0, nullptr);
+	updateShadowDescriptor();
 
 	return true;
 }
@@ -449,7 +470,7 @@ bool initialize() {
 	uniform_stride = uint32_t((sizeof(Uniforms) + alignment - 1) / alignment * alignment);
 	uniform_buffer = graphics::createBuffer(std::size(objects) * uniform_stride,
 	                                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-	return uniform_buffer.buffer && shadow_map.create() && createDescriptorSet() && createPipelineLayout() &&
+	return uniform_buffer.buffer && shadow_map.create(256u << shadow_resolution_level) && createDescriptorSet() && createPipelineLayout() &&
 	       createPipeline(false, pipeline) && createPipeline(true, shadow_pipeline);
 }
 
@@ -484,13 +505,23 @@ void update(double time) {
 	rotation_angle += delta_time * rotation_speed;
 
 	ImGui::SetNextWindowSize(ImVec2(400.0f, 0.0f), ImGuiCond_FirstUseEver);
-	ImGui::SetNextWindowCollapsed(true, ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowCollapsed(false, ImGuiCond_Once);
 	ImGui::Begin("Lab 4 - Shadow mapping");
 	ImGui::ColorEdit3("Background", clear_color);
 	ImGui::SliderFloat("Rotation speed", &rotation_speed, 0.0f, 3.0f);
 
-	ImGui::SliderFloat("Sun half-width", &shadow_half_width, 2.0f, 12.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-	ImGui::SliderFloat("Depth bias", &depth_bias, 0.0f, 12.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+	if (ImGui::CollapsingHeader("Shadows", ImGuiTreeNodeFlags_DefaultOpen)) {
+		constexpr const char* sizes[] = {"256 x 256", "512 x 512", "1024 x 1024", "2048 x 2048", "4096 x 4096"};
+		int level = shadow_resolution_level;
+		if (ImGui::SliderInt("Resolution", &level, 0, int(std::size(sizes)) - 1, sizes[level], ImGuiSliderFlags_NoInput)) {
+			shadow_resize_failed = !resizeShadowMap(256u << level);
+			if (!shadow_resize_failed) shadow_resolution_level = level;
+		}
+		if (shadow_resize_failed) ImGui::TextWrapped("Could not allocate this shadow map. Previous size retained.");
+		ImGui::SliderFloat("Sun half-width", &shadow_half_width, 2.0f, 12.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::Text("Projection coverage: %.1f x %.1f units", 2 * shadow_half_width, 2 * shadow_half_width);
+		ImGui::SliderFloat("Depth bias", &depth_bias, 0.0f, 12.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+	}
 
 	// Ctrl+Click allows typing a value out of the slider range, AlwaysClamp forbids that
 	if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -592,7 +623,7 @@ bool render(const graphics::internal::FrameData& fd) {
 	shadow_map.begin(cb);
 	// Slope compensation covers the depth variation across a shadow texel.
 	vkCmdSetDepthBias(cb, depth_bias, 0.0f, depth_bias);
-	drawScene(cb, shadow_pipeline, graphics::ShadowMap::extent);
+	drawScene(cb, shadow_pipeline, shadow_map.extent);
 	shadow_map.end(cb);
 
 	VkClearValue clear_values[2];
